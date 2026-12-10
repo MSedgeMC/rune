@@ -289,13 +289,30 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
     );
 
     // `rune-psychoscript`: `Sources::from_dir` uses `std::fs`, which is available on WASI.
-    let sources = read_crate_file("rune-psychoscript", "src/sources.rs");
-    assert!(
-        sources.contains(
-            "#[cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))]\n    pub fn from_dir"
-        ) || sources.contains(
-            "#[cfg(not(all(target_arch = \"wasm32\", target_os = \"unknown\")))]\r\n    pub fn from_dir"
-        ),
-        "crates/rune-psychoscript/src/sources.rs must enable Sources::from_dir on non-browser wasm32 targets",
+    assert_cfg_gates(
+        "rune-psychoscript",
+        &read_crate_file("rune-psychoscript", "src/sources.rs"),
+        "pub fn from_dir",
+        r#"#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]"#,
+    );
+}
+
+/// Asserts the nearest `#[cfg]` above `item` is exactly `cfg`, so attributes such as
+/// `#[inline]` may sit between them and line endings do not matter.
+#[cfg(not(target_arch = "wasm32"))]
+fn assert_cfg_gates(crate_name: &str, src: &str, item: &str, cfg: &str) {
+    let lines: Vec<&str> = src.lines().map(str::trim).collect();
+    let item_at = lines
+        .iter()
+        .position(|line| line.starts_with(item))
+        .unwrap_or_else(|| panic!("crates/{crate_name} must declare {item}"));
+    let gate = lines[..item_at]
+        .iter()
+        .rev()
+        .find(|line| line.starts_with("#[cfg"))
+        .unwrap_or_else(|| panic!("crates/{crate_name}: {item} must be cfg-gated"));
+    assert_eq!(
+        *gate, cfg,
+        "crates/{crate_name}: {item} must be gated by {cfg}",
     );
 }
