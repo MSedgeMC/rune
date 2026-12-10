@@ -216,7 +216,7 @@ impl RuntimeCore {
             st.moved();
             if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
             if self.virtual_window_changed() {
-                self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+                self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() });
             }
         }
         self.reveal_row_x(app, scope, key, highlight, instant || glide);
@@ -295,11 +295,10 @@ impl RuntimeCore {
             let Some(scroll) = self.scroll.scrolls.get_mut(&id) else { return (false, None) };
             let was = first.then_some(Was { id, offset: scroll.offset, glide: scroll.glide(), viewport });
             scroll.max = max;
-            if first {
-                if detach { scroll.release_pin(); } else { scroll.halt(); }
-            }
             // Only test visibility on the initial mounted placement so an unmounted row temporarily
             // brought into view on pass 0 is still centred on its measured highlight in pass 1.
+            // Check before `scroll.halt()` so an already-visible `unless_visible` reveal never
+            // kills an active momentum coast or glide.
             if r.unless_visible && first && !estimated {
                 let reveal_to = scroll_edge::reveal(scroll.offset, top, height, vis_viewport, margin).clamp(0.0, scroll.max);
                 if (reveal_to - scroll.offset).abs() <= 0.5 {
@@ -308,9 +307,15 @@ impl RuntimeCore {
                     return (false, was);
                 }
             }
-            if first && !detach { scroll.let_down = false; }
+            if first {
+                if detach { scroll.release_pin(); } else { scroll.halt(); }
+                if !detach { scroll.let_down = false; }
+            }
             (was, scroll.offset, scroll.pinned())
         };
+        if first && r.unless_visible {
+            self.scroll.requests.step(requests::Event::CancelViewport { viewport: &path });
+        }
         let raw_offset = place(center, cur, top, height, vis_viewport, margin).clamp(0.0, max);
         let offset = if estimated {
             if let Some(scroll) = self.scroll.scrolls.get_mut(&id) {
@@ -349,7 +354,7 @@ impl RuntimeCore {
         }
         let window = if first || estimated { self.virtual_window_changed() } else { self.virtual_viewport_uncovered() };
         if window {
-            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+            self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, preserve_scroll_slack: true, ..Tx::default() });
             // The commit measured rows that were estimates: the next placement clamps to the end
             // they make.
             if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {

@@ -383,6 +383,40 @@ impl RuntimeCore {
     /// field's enclosing scroll viewports on each axis just far enough to show the caret line, as
     /// a browser does for a textarea, leaving each viewport's `El::scroll_margin` like CSS
     /// `scroll-padding`.
+    /// Drops `keep_on_screen` and pending reveal requests only on scroll viewports enclosing the
+    /// focused editor or caret-browse target, preserving holds on sibling viewports.
+    pub(in crate::runtime) fn drop_caret_scroll_holds(&mut self) {
+        if self.scroll.requests.is_empty() {
+            return;
+        }
+        let target_idx = self
+            .caret_browse_focus_in(&self.tree.nodes)
+            .map(|(fi, _, _)| fi)
+            .or_else(|| self.focused_index())
+            .or_else(|| self.selectable_focus_mounted().map(|(fi, _, _)| fi));
+        if let Some(i) = target_idx {
+            let mut cur = Some(i);
+            while let Some(v) = cur.and_then(|p| self.tree.nodes[p].parent().filter(|_| self.tree.nodes[p].above.is_none())) {
+                cur = Some(v);
+                if self.tree.nodes[v].scroll.is_some() {
+                    self.scroll.requests.step(requests::Event::CancelViewport {
+                        viewport: &self.tree.nodes[v].path,
+                    });
+                }
+            }
+            return;
+        }
+        if let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p)) {
+            for (vl_path, v) in &self.commit.virtuals {
+                if element_path::in_scope(&path, Some(vl_path)) {
+                    self.scroll.requests.step(requests::Event::CancelViewport {
+                        viewport: &v.scroll_path,
+                    });
+                }
+            }
+        }
+    }
+
     pub(in crate::runtime) fn follow_caret(&mut self, app: &mut dyn AppDriver) {
         if self.focused_index().is_none()
             && let Some(path) = self.kbd.focus.owned().filter(|p| self.commit.virtual_inputs.contains_key(p))

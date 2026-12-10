@@ -36,16 +36,16 @@ pub const J_BRAKE: f32 = 320_000.0;
 pub const V_MAX: f32 = 960.0;
 /// Seconds without a new word that make the next one a restart rather than a steady creep.
 pub const RESTART_AFTER: f32 = 0.4;
-/// Legacy alias kept for internal restart bookkeeping.
+/// Duration (s) over which post-pause restart boost decays.
 pub const RESTART_DECAY: f32 = 0.25;
-/// Legacy aliases kept for compatibility.
-pub const TRAIL: f32 = 5.2;
-pub const MIN: f32 = 10.0;
-pub const STEADY: f32 = 3.0;
-pub const LAND: f32 = 18.0;
-pub const LAND_MIN: f32 = 8.0;
-pub const MAX: f32 = 40.0;
-pub const ACCEL: f32 = A_UP;
+
+/// Smoothly tapers fresh-mount pickup boost across `h` in `[24.0, 48.0]` pt so acceleration
+/// limits never step mid-climb across a hard height threshold.
+#[inline]
+pub fn mount_boost(h: f32, boost: f32) -> f32 {
+    let u = ((h - 24.0) / (48.0 - 24.0)).clamp(0.0, 1.0);
+    boost * (1.0 - u * u * (3.0 - 2.0 * u))
+}
 
 /// Whether a row climbs on its stream's [`pace`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -100,7 +100,7 @@ impl GrowTrack {
         } else {
             0.0
         };
-        let mount_boost = if self.h < 40.0 { boost } else { 0.0 };
+        let mount_boost = pace::mount_boost(self.h, boost);
         let a_up = if !superseded && edge_accel > 0.0 {
             edge_accel + (3200.0 - edge_accel).max(0.0) * mount_boost
         } else {

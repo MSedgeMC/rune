@@ -252,3 +252,146 @@ fn last_streaming_row_lands_with_superseded_false_and_no_velocity_spike() {
         "last-row end-of-stream must not spike velocity ({v_at_end} -> {max_land_v})"
     );
 }
+
+#[test]
+fn growth_run_handles_unmounted_head_vanished_row_and_shutting_velocity_handoff() {
+    use crate::growth::{FoldGlide, GrowTrack, substeps};
+    use rune_motion::NodeId;
+
+    let id = |n: u64| NodeId(n);
+    let fold_kind = Some((FoldGlide { spring: Spring::new(0.26, 0.0), feather: Some(10.0) }, f32::INFINITY));
+
+    // 1. Unmounted `first` row in a waiting `GrowthRun` must not deadlock on an unrelated paced row.
+    let (paced_id, r0, r1) = (id(10), id(20), id(21));
+    let mut grows = HashMap::default();
+    let mut paced = GrowTrack::settled(10.0);
+    paced.set_kind(true, false, None);
+    paced.retarget(80.0);
+    paced.set_kind(false, false, None);
+    grows.insert(paced_id, paced);
+    for r in [r0, r1] {
+        let mut g = GrowTrack::settled(0.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(30.0);
+        grows.insert(r, g);
+    }
+    let mut stack = Stack::default();
+    stack.order = vec![r1, paced_id]; // `r0` (`first`) is absent; `paced_id` is below `r1`
+    stack.runs.push(GrowthRun::link(&[r0, r1], &grows).unwrap());
+    let (_, grown) = tracks::MotionState::step_growth_runs(
+        &mut stack,
+        &mut grows,
+        substeps(1.0 / 60.0),
+        GrowthSpec::default(),
+    );
+    assert!(grown > 0.0, "unmounted head row must not deadlock GrowthRun at h == 0");
+
+    // 2. Opening `GrowthRun` breaks when a middle row vanishes from `grows` and `order`.
+    let (a0, a1, a2) = (id(30), id(31), id(32));
+    let mut open_grows = HashMap::default();
+    for r in [a0, a1, a2] {
+        let mut g = GrowTrack::settled(0.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(30.0);
+        open_grows.insert(r, g);
+    }
+    let mut open_run = GrowthRun::link(&[a0, a1, a2], &open_grows).unwrap();
+    open_run.step(substeps(0.08), GrowthSpec::default().spring, &GrowthSpec::default().edge, &mut open_grows);
+    open_grows.remove(&a1);
+    assert!(
+        !open_run.commit(&[a0, a2], &mut open_grows),
+        "opening GrowthRun with vanished middle row must break"
+    );
+
+    // 3. Shutting `GrowthRun` broken mid-collapse hands off negative velocity only to mid-flight rows
+    //    (`0 < h < extent` and `h != target`), never to rows sitting at `h == extent == target`.
+    let (s0, s1) = (id(40), id(41));
+    let mut shut_grows = HashMap::default();
+    for r in [s0, s1] {
+        let mut g = GrowTrack::settled(30.0);
+        g.set_kind(false, false, fold_kind);
+        g.retarget(0.0);
+        shut_grows.insert(r, g);
+    }
+    let mut shut_run = GrowthRun::link(&[s0, s1], &shut_grows).unwrap();
+    shut_run.step(substeps(0.05), GrowthSpec::default().spring, &GrowthSpec::default().edge, &mut shut_grows);
+    shut_grows.get_mut(&s0).unwrap().retarget(30.0);
+    let s1_h = shut_grows[&s1].h;
+    assert!(s1_h > 0.5 && s1_h < 29.5, "expected s1 mid-collapse, got {s1_h}");
+    assert!(!shut_run.commit(&[s0, s1], &mut shut_grows));
+    assert!(
+        shut_grows[&s1].v < -1.0,
+        "mid-collapse shutting row must inherit negative run velocity, got {}",
+        shut_grows[&s1].v
+    );
+    assert_eq!(
+        shut_grows[&s0].v,
+        0.0,
+        "row already at its reopened target=extent must not receive negative shutting velocity"
+    );
+}
+
+#[test]
+fn streaming_withheld_line_uses_soft_feather_floor_and_keeps_edge_top_monotonic() {
+    use crate::text;
+
+    struct StreamRow {
+        body: String,
+    }
+    fn view(s: &StreamRow, _: &mut Cx<StreamRow>) -> El {
+        col()
+            .w(240.0)
+            .growth(GrowthSpec::default())
+            .child(
+                col()
+                    .key("msg")
+                    .w_full()
+                    .streaming(true)
+                    .child(text(&s.body).key("t").w_full().wrap()),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        StreamRow { body: "first line of streaming text that wraps onto two lines nicely".into() },
+        view,
+        (240.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let msg_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap();
+    let msg_id = rt.tree.nodes[msg_idx].id;
+
+    rt.update(|s, _| s.body.push_str(" plus a second burst of words so it climbs and catches up"));
+    for _ in 0..180 {
+        rt.frame(1.0 / 120.0);
+    }
+    let h_caught_up = rt.tree.nodes[msg_idx].local.h;
+    assert!(
+        rt.paint.edge_top.get(&msg_id).copied().unwrap_or(0.0) >= h_caught_up - 0.5,
+        "caught-up streaming row must preserve edge_top at {h_caught_up}, got {:?}",
+        rt.paint.edge_top.get(&msg_id)
+    );
+
+    rt.update(|s, _| {
+        s.body.push_str(
+            " and now several more wrapped lines arrive together so withheld exceeds floor while climbing smoothly",
+        );
+    });
+    let mut peak_mask = 0.0_f32;
+    for _ in 0..45 {
+        rt.frame(1.0 / 120.0);
+        let idx = rt.tree.node_index[&msg_id];
+        let g = &rt.motion.grows[&msg_id];
+        let mask = rt.paint.row_mask[idx];
+        assert!(
+            g.h - mask >= h_caught_up - 0.5,
+            "feather top {} retreated above previously caught-up height {h_caught_up}",
+            g.h - mask
+        );
+        peak_mask = peak_mask.max(mask);
+    }
+    assert!(
+        peak_mask > GrowthSpec::default().edge.floor + 1.0,
+        "expected softened streaming/withheld feather > floor, got {peak_mask}"
+    );
+}

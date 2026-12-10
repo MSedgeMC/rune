@@ -123,12 +123,15 @@ struct Dev {
 #[derive(Clone, Debug, PartialEq)]
 struct DevReveal {
     len: usize,
+    prefix: String,
     words: Vec<(u32, f64)>,
+    word_fades: Vec<f32>,
     fade: f32,
 }
 
 impl Dev {
-    /// `commit/apply.rs`'s reveal block, as it was.
+    /// `commit/apply.rs`'s reveal block, as it was (with prefix-hash rewrite detection and
+    /// per-word fade duration continuity).
     fn commit(&mut self, content: &str, was_present: bool, instant: bool, now: f64, facts: Facts) {
         // Dev's `if spec.reveal >= 0.0`: a text with its reveal off keeps whatever it had, its
         // length included, so bytes that arrived meanwhile fade in when it comes back.
@@ -138,19 +141,24 @@ impl Dev {
         let fade = facts.fade;
         // The walk's window keeps every commit's motion, so no commit is unprompted.
         let mounted_late = !was_present && !instant;
-        let st = self.state.get_or_insert_with(|| DevReveal {
-            len: if mounted_late { 0 } else { content.len() },
-            words: Vec::new(),
-            fade,
+        let st = self.state.get_or_insert_with(|| {
+            let len = if mounted_late { 0 } else { content.len() };
+            DevReveal {
+                len,
+                prefix: content[..len].to_owned(),
+                words: Vec::new(),
+                word_fades: Vec::new(),
+                fade,
+            }
         });
-        // Finished words leave the list (under the longer of the two fades, which is opaque
-        // under both); their alpha was 1 either way.
-        let was_fade = st.fade;
-        prune_words(&mut st.words, now, was_fade.max(fade));
+        prune_words_per_fade(&mut st.words, &mut st.word_fades, now, st.fade);
         st.fade = fade;
-        if instant || content.len() < st.len || !content.is_char_boundary(st.len) {
+        if instant || content.len() < st.len || !content.is_char_boundary(st.len) || !content.starts_with(&st.prefix) {
             st.len = content.len();
+            st.prefix.clear();
+            st.prefix.push_str(content);
             st.words.clear();
+            st.word_fades.clear();
         } else if content.len() > st.len && fade > 0.0 {
             let mut starts = Vec::new();
             word_starts(content, st.len, &mut starts);
@@ -168,23 +176,29 @@ impl Dev {
             let mut tn = if chain > own { chain + stagger } else { own };
             for b in starts {
                 st.words.push((b, tn));
+                st.word_fades.push(fade);
                 tn += stagger;
             }
             if !facts.time_scaled && let Some(last) = st.words.last() {
                 self.chain = self.chain.max(last.1);
             }
             st.len = content.len();
+            st.prefix.clear();
+            st.prefix.push_str(content);
         } else {
             st.len = content.len();
+            st.prefix.clear();
+            st.prefix.push_str(content);
         }
     }
 
     /// `reveals_active`'s step, as it was, plus the finished prefix leaving.
     fn tick(&mut self, now: f64) {
         let Some(st) = &mut self.state else { return };
-        prune_words(&mut st.words, now, st.fade);
+        prune_words_per_fade(&mut st.words, &mut st.word_fades, now, st.fade);
         if st.words.is_empty() {
             st.words.clear();
+            st.word_fades.clear();
         }
     }
 
@@ -207,22 +221,32 @@ impl Dev {
             return 1.0;
         }
         let t0 = st.words[i - 1].1;
-        if st.fade <= 0.0 {
+        let fade = st.word_fades.get(i - 1).copied().unwrap_or(st.fade);
+        if fade <= 0.0 {
             return if now >= t0 { 1.0 } else { 0.0 };
         }
-        ease_out(((now - t0) / st.fade as f64) as f32)
+        ease_out(((now - t0) / f64::from(fade)) as f32)
     }
 }
 
-/// Drops the words fully shown at `now`.
-fn prune_words(words: &mut Vec<(u32, f64)>, now: f64, fade: f32) {
-    let done = if fade <= 0.0 {
-        words.partition_point(|w| now >= w.1)
-    } else {
-        words.partition_point(|w| now - w.1 >= f64::from(fade))
-    };
+/// Drops the words fully shown at `now` under their scheduled fade duration.
+fn prune_words_per_fade(words: &mut Vec<(u32, f64)>, word_fades: &mut Vec<f32>, now: f64, default_fade: f32) {
+    let mut done = 0;
+    while done < words.len() {
+        let fade = word_fades.get(done).copied().unwrap_or(default_fade);
+        let finished = if fade <= 0.0 {
+            now >= words[done].1
+        } else {
+            now - words[done].1 >= f64::from(fade)
+        };
+        if !finished {
+            break;
+        }
+        done += 1;
+    }
     if done > 0 {
         words.drain(..done);
+        word_fades.drain(..done.min(word_fades.len()));
     }
 }
 

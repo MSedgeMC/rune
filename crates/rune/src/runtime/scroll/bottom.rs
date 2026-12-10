@@ -52,7 +52,20 @@ const WAITED: SlackPhase = SlackPhase::Held { grew_at: f64::NEG_INFINITY };
 impl Slack {
     pub(in crate::runtime) fn height(&self) -> f32 { self.track.h }
 
-    pub(in crate::runtime) fn moving(&self) -> bool { self.track.h != 0.0 || self.stepped }
+    pub(in crate::runtime) fn moving(&self) -> bool {
+        (self.track.h != 0.0 && matches!(self.phase, SlackPhase::Closing)) || self.stepped
+    }
+
+    /// Animation-time instant (`self.t`) when a resting `SlackPhase::Held` wait expires and
+    /// transitions to `SlackPhase::Closing`, if any.
+    pub(in crate::runtime) fn hold_wake_at(&self) -> Option<f64> {
+        match self.phase {
+            SlackPhase::Held { grew_at } if self.track.h > 0.0 && grew_at.is_finite() => {
+                Some(grew_at + SLACK_WAIT)
+            }
+            _ => None,
+        }
+    }
 
     /// No slack, in a window of this size.
     pub(in crate::runtime) fn landed(window: (f32, f32)) -> Slack { Slack { window, ..Slack::default() } }
@@ -377,10 +390,21 @@ impl RuntimeCore {
         Some(f64::from((top - self.tree.nodes[c].target[1]) - (bottom - self.tree.nodes[i].target[3])))
     }
 
+    /// Earliest animation-time instant (`self.t`) when any pinned `stick_bottom` viewport's
+    /// `SlackPhase::Held` wait expires and starts closing.
+    pub(in crate::runtime) fn slack_hold_wake_at(&self) -> Option<f64> {
+        self.scroll
+            .scrolls
+            .values()
+            .filter(|st| st.pinned() && !st.slack.moving())
+            .filter_map(|st| st.slack.hold_wake_at())
+            .min_by(f64::total_cmp)
+    }
+
     /// Steps stick-to-bottom viewport `i`'s `Slack` after its offset. Returns whether any is left.
     pub(in crate::runtime) fn step_slack(&mut self, i: usize, dt: f32) -> bool {
         let id = self.tree.nodes[i].id;
-        if self.scroll.scrolls.get(&id).is_some_and(|st| !st.pinned() && !st.slack.moving()) {
+        if self.scroll.scrolls.get(&id).is_some_and(|st| !st.pinned() && st.slack.height() == 0.0 && !st.slack.moving()) {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.slack.edges = None;
                 st.slack.follow = false;

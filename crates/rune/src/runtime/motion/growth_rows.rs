@@ -117,7 +117,8 @@ impl RuntimeCore {
                     let folded = landed && self.holds_exiting(ri);
                     if landed && !folded { emptied.push(*id); }
                     if spec.edge.clip && !overflows && (g.h < g.target - 0.01 || g.mask > 0.01 || withheld > 0.01 || rewrap || g.shutting_fold() || folded) {
-                        let mut want = g.mask.max(withheld.min(spec.edge.floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
+                        let withheld_floor = spec.edge.floor.max(spec.edge.mask_max * 0.5);
+                        let mut want = g.mask.max(withheld.min(withheld_floor)).max(if rewrap { spec.edge.floor } else { 0.0 });
                         if (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
                             if let Some(&top) = self.paint.edge_top.get(id) {
                                 want = want.min((g.h - top).max(0.0));
@@ -128,6 +129,9 @@ impl RuntimeCore {
                             self.paint.edge_top.remove(id);
                         }
                         self.paint.row_mask[ri] = want;
+                    } else if spec.edge.clip && !overflows && (g.streaming || g.paced()) && g.target >= g.h - 1e-3 {
+                        let top = self.paint.edge_top.entry(*id).or_insert(f32::NEG_INFINITY);
+                        *top = (*top).max(g.h);
                     } else {
                         self.paint.edge_top.remove(id);
                     }

@@ -200,3 +200,149 @@ fn content_growth_past_fixed_margin_while_stationary_reports_true() {
     }
     assert_eq!(&rt.state.reports[before..], &[true]);
 }
+
+#[test]
+fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_preserves_it() {
+    #[derive(Default)]
+    struct DockState {
+        rows: usize,
+        dock: f32,
+    }
+    fn dock_view(s: &DockState, _: &mut Cx<DockState>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth({
+                let mut g = crate::el::GrowthSpec::default();
+                g.spring = crate::Spring::new(0.08, 0.0);
+                g.edge.mask_max = 0.0;
+                g.edge.floor = 0.0;
+                g
+            })
+            .virtual_rows(
+                s.rows,
+                48.0,
+                |_: &DockState, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &DockState, i| el().w_full().h(if i >= 30 { 12.0 } else { 48.0 }),
+            );
+        col()
+            .size(320.0, 400.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock))
+    }
+
+    let mut rt = crate::runtime::Runtime::new(
+        DockState { rows: 30, dock: 120.0 },
+        dock_view,
+        (320.0, 400.0),
+        crate::runtime::Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    for _ in 0..8 {
+        if !rt.animating {
+            break;
+        }
+        rt.frame(1.0 / 120.0);
+    }
+
+    // Shrink the dock by 84 pt on a fast 25 ms tween while a small 12 pt row grows in (~20 ms):
+    // once both the dock resize and row growth land, ~72 pt of freed room sits in `SlackPhase::Held`
+    // waiting out `SLACK_WAIT` (120 ms) with zero active scene/growth tracks.
+    rt.update(|s, tx| {
+        s.dock = 36.0;
+        s.rows = 31;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
+    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let mut animating_at_hold = true;
+    for _ in 0..48 {
+        animating_at_hold = rt.frame(1.0 / 120.0);
+        if !animating_at_hold {
+            break;
+        }
+    }
+    let held_h = rt.scroll.scrolls[&scroll_id].slack.height();
+    assert!(
+        held_h > 20.0 && matches!(rt.scroll.scrolls[&scroll_id].slack.phase, SlackPhase::Held { .. }),
+        "expected >20 pt Held slack, got {:?}",
+        rt.scroll.scrolls[&scroll_id].slack
+    );
+    assert!(
+        !animating_at_hold && !rt.animating,
+        "SlackPhase::Held must not keep continuous 120 Hz frames alive"
+    );
+    let wake = rt.wake_deadline().expect("SlackPhase::Held must arm a deadline wake");
+    assert!(
+        wake > rt.clock + 0.02 && wake <= rt.clock + SLACK_WAIT + 1e-4,
+        "wake deadline {wake} should lie within (clock, clock + SLACK_WAIT] (clock={})",
+        rt.clock
+    );
+    assert!(
+        rt.paint.fast.idle_stamp.is_some(),
+        "SlackPhase::Held wake must remain idle_paint_eligible"
+    );
+    assert!(!rt.frame(0.01));
+
+    // Internal virtual-scroll `Commit::Instant` pass preserves active `Slack` instead of landing it.
+    {
+        let (core, mut app) = rt.split_mut();
+        core.commit_virtual_scroll(
+            &mut app,
+            &crate::el::Tx { commit: crate::el::Commit::Instant, ..crate::el::Tx::default() },
+        );
+    }
+    assert!(
+        (rt.scroll.scrolls[&scroll_id].slack.height() - held_h).abs() < 0.5,
+        "internal virtual-scroll instant commit must preserve active Slack ({held_h} -> {})",
+        rt.scroll.scrolls[&scroll_id].slack.height()
+    );
+
+    // Crossing `wake` wakes into `SlackPhase::Closing` (`animating == true`) and glides shut.
+    let wait_rem = (wake - rt.clock) + 1.0 / 120.0;
+    assert!(rt.frame(wait_rem), "crossing SLACK_WAIT must start closing glide");
+    assert!(matches!(rt.scroll.scrolls[&scroll_id].slack.phase, SlackPhase::Closing));
+    let mut guard = 0;
+    while (rt.animating || rt.wake_deadline().is_some()) && guard < 240 {
+        rt.frame(1.0 / 120.0);
+        guard += 1;
+    }
+    assert!(
+        rt.scroll.scrolls[&scroll_id].slack.height().abs() < 0.05,
+        "slack closed smoothly to zero: {}",
+        rt.scroll.scrolls[&scroll_id].slack.height()
+    );
+
+    // Explicit user `tx.instant()` still lands `Slack` immediately.
+    rt.update(|s, tx| {
+        s.dock = 120.0;
+        tx.settle();
+    });
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.dock = 36.0;
+        s.rows = 32;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    for _ in 0..8 {
+        rt.frame(1.0 / 120.0);
+    }
+    assert!(rt.scroll.scrolls[&scroll_id].slack.height() > 20.0);
+    rt.update(|_, tx| {
+        tx.instant();
+    });
+    rt.frame(1.0 / 120.0);
+    assert_eq!(
+        rt.scroll.scrolls[&scroll_id].slack.height(),
+        0.0,
+        "explicit user tx.instant() must land Slack"
+    );
+}

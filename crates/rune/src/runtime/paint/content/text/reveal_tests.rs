@@ -319,7 +319,10 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
                 words: vec![(5, now + 0.02), (6, now + 0.04)],
+                word_fades: vec![0.18; 2],
                 fade: 0.18,
             },
         );
@@ -343,7 +346,10 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
                 words: vec![(4, now2), (6, now2 + 0.04)],
+                word_fades: vec![0.18; 2],
                 fade: 0.18,
             },
         );
@@ -797,7 +803,12 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             id,
             RevealPhase::Fading {
                 shown: 24,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(
+                    &b"settled input line
+second line"[..24],
+                ),
                 words: vec![(19, now)],
+                word_fades: vec![0.20; 1],
                 fade: 0.20,
             },
         );

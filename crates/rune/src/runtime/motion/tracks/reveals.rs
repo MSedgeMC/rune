@@ -19,9 +19,15 @@ impl MotionState {
         !self.reveals.is_empty() && self.reveals.get(&id).is_some_and(RevealPhase::fading)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn reveal_caught_up(&self, id: NodeId, len: usize) -> bool {
         self.reveals.get(&id).is_some_and(|r| r.caught_up(len))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn reveal_caught_up_content(&self, id: NodeId, content: &str) -> bool {
+        self.reveals.get(&id).is_some_and(|r| r.caught_up_content(content))
     }
 
     #[inline]
@@ -94,13 +100,16 @@ impl MotionState {
             Entry::Occupied(st) => (st.into_mut(), false),
             Entry::Vacant(st) => {
                 let shown = if mounted_late { 0 } else { content.len() };
-                (st.insert(RevealPhase::Idle { shown }), true)
+                let prefix_hash = reveal_phase::prefix_hash(&content.as_bytes()[..shown]);
+                (st.insert(RevealPhase::Idle { shown, prefix_hash }), true)
             }
         };
+        let shown = st.shown();
         let arrival = if snapped
             || (!was_present && virtual_mount)
-            || content.len() < st.shown()
-            || !content.is_char_boundary(st.shown())
+            || content.len() < shown
+            || !content.is_char_boundary(shown)
+            || (!vacant && reveal_phase::prefix_hash(&content.as_bytes()[..shown]) != st.prefix_hash())
         {
             Arrival::Replaced
         } else if !vacant {

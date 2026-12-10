@@ -54,19 +54,34 @@ pub(in crate::runtime) enum RevealEffect {
     Started(f64),
 }
 
+/// Deterministic 64-bit hash of a text prefix `bytes` for rewrite detection.
+#[inline]
+pub(in crate::runtime) fn prefix_hash(bytes: &[u8]) -> u64 {
+    use std::hash::Hasher;
+    let mut h = rune_motion::Fx::default();
+    h.write(bytes);
+    h.finish()
+}
+
 /// A streaming text's word reveal.
 #[derive(Clone, Debug)]
 pub(in crate::runtime) enum RevealPhase {
     /// Caught up: `shown` bytes of its content are visible and no word fades.
-    Idle { shown: usize },
-    /// The words in `words` (`(start byte, start time)`, oldest first) fade in over `fade`
-    /// seconds each; the text shows the first `shown` bytes whole. Never empty: a commit with
-    /// no new words leaves the phase `Idle`.
-    Fading { shown: usize, words: Vec<(u32, f64)>, fade: f32 },
+    Idle { shown: usize, prefix_hash: u64 },
+    /// The words in `words` (`(start byte, start time)`, oldest first) fade in over their
+    /// scheduled `word_fades` duration (defaulting to `fade`); the text shows the first `shown`
+    /// bytes whole. Never empty: a commit with no new words leaves the phase `Idle`.
+    Fading {
+        shown: usize,
+        prefix_hash: u64,
+        words: Vec<(u32, f64)>,
+        word_fades: Vec<f32>,
+        fade: f32,
+    },
 }
 
 impl Default for RevealPhase {
-    fn default() -> Self { RevealPhase::Idle { shown: 0 } }
+    fn default() -> Self { RevealPhase::Idle { shown: 0, prefix_hash: prefix_hash(b"") } }
 }
 
 impl RevealPhase {
@@ -78,13 +93,13 @@ impl RevealPhase {
                 // so `Fade::alpha` reads 1 for every byte before the first still-fading word.
                 // Only once every word has shown does the phase go back to `Idle`: the front of
                 // the list leaving alone would move `shown` backwards.
-                let caught_up = if let RevealPhase::Fading { shown, words, fade } = self {
-                    prune_finished(words, now, *fade);
-                    words.is_empty().then_some(*shown)
+                let caught_up = if let RevealPhase::Fading { shown, prefix_hash, words, word_fades, fade } = self {
+                    prune_finished(words, word_fades, now, *fade);
+                    words.is_empty().then_some((*shown, *prefix_hash))
                 } else {
                     None
                 };
-                if let Some(shown) = caught_up { *self = RevealPhase::Idle { shown }; }
+                if let Some((shown, prefix_hash)) = caught_up { *self = RevealPhase::Idle { shown, prefix_hash }; }
                 Effects::none()
             }
             RevealEvent::Shift { shift } => {
@@ -115,18 +130,22 @@ impl RevealPhase {
         use crate::el::RevealUnit;
         // The units a commit keeps, the byte its fade had already consumed, and the fade those
         // kept units were given (which may differ from this commit's).
-        let (mut words, from, was_fade) = match arrival {
+        let (mut words, mut word_fades, from, was_fade) = match arrival {
             Arrival::Kept => match std::mem::take(self) {
-                RevealPhase::Idle { shown } => (Vec::new(), shown, fade),
-                RevealPhase::Fading { shown, words, fade: was } => (words, shown, was),
+                RevealPhase::Idle { shown, .. } => (Vec::new(), Vec::new(), shown, fade),
+                RevealPhase::Fading { shown, words, mut word_fades, fade: was, .. } => {
+                    if word_fades.len() < words.len() {
+                        word_fades.resize(words.len(), was);
+                    }
+                    (words, word_fades, shown, was)
+                }
             },
-            Arrival::Entering => (Vec::new(), 0, fade),
-            Arrival::Landed | Arrival::Replaced => (Vec::new(), content.len(), fade),
+            Arrival::Entering => (Vec::new(), Vec::new(), 0, fade),
+            Arrival::Landed | Arrival::Replaced => (Vec::new(), Vec::new(), content.len(), fade),
         };
-        // Finished units are fully shown whatever the list says, so dropping them (under the
-        // longer of the two fades, which is opaque under both) bounds the list to the units
-        // still fading and leaves every byte's alpha where it was.
-        prune_finished(&mut words, now, was_fade.max(fade));
+        // Finished units are fully shown under their own scheduled duration, so dropping them
+        // bounds the list to the units still fading and leaves every byte's alpha continuous.
+        prune_finished(&mut words, &mut word_fades, now, was_fade);
         let mut effects = Effects::none();
         if content.len() > from && fade > 0.0 {
             let mut starts = Vec::new();
@@ -181,6 +200,7 @@ impl RevealPhase {
             };
             for b in starts {
                 words.push((b, tn));
+                word_fades.push(fade);
                 tn += stagger;
             }
             if let (true, Some(last)) = (chain.is_some(), words.last()) {
@@ -188,9 +208,12 @@ impl RevealPhase {
                 effects.push(RevealEffect::Started(last.1));
             }
         }
-        *self =
-            if words.is_empty() { RevealPhase::Idle { shown: content.len() } }
-            else { RevealPhase::Fading { shown: content.len(), words, fade } };
+        let next_hash = prefix_hash(content.as_bytes());
+        *self = if words.is_empty() {
+            RevealPhase::Idle { shown: content.len(), prefix_hash: next_hash }
+        } else {
+            RevealPhase::Fading { shown: content.len(), prefix_hash: next_hash, words, word_fades, fade }
+        };
         effects
     }
 
@@ -200,13 +223,31 @@ impl RevealPhase {
     /// The byte its words have been shown up to.
     pub(in crate::runtime) fn shown(&self) -> usize {
         match *self {
-            RevealPhase::Idle { shown } | RevealPhase::Fading { shown, .. } => shown,
+            RevealPhase::Idle { shown, .. } | RevealPhase::Fading { shown, .. } => shown,
+        }
+    }
+
+    /// Hash of the `shown` content prefix from the last commit.
+    pub(in crate::runtime) fn prefix_hash(&self) -> u64 {
+        match *self {
+            RevealPhase::Idle { prefix_hash, .. } | RevealPhase::Fading { prefix_hash, .. } => prefix_hash,
         }
     }
 
     /// Nothing fading, and `end` bytes of content are all shown: a memo or a cache holding this
     /// text holds what the text draws.
+    #[cfg(test)]
     pub(in crate::runtime) fn caught_up(&self, end: usize) -> bool { !self.fading() && self.shown() == end }
+
+    /// Nothing fading, and `content` matches both `shown` byte length and `prefix_hash` so an
+    /// equal-length rewrite never skips `commit_reveal`.
+    pub(in crate::runtime) fn caught_up_content(&self, content: &str) -> bool {
+        matches!(
+            *self,
+            RevealPhase::Idle { shown, prefix_hash: h }
+                if shown == content.len() && h == prefix_hash(content.as_bytes())
+        )
+    }
 
     /// The words still fading, oldest first; empty when the text has caught up.
     #[cfg(test)]
@@ -221,7 +262,9 @@ impl RevealPhase {
     /// glyph looks at the phase again.
     pub(in crate::runtime) fn fade(&self) -> Option<Fade<'_>> {
         match self {
-            RevealPhase::Fading { words, fade, .. } => Some(Fade { words, fade: *fade }),
+            RevealPhase::Fading { words, word_fades, fade, .. } => {
+                Some(Fade { words, word_fades, fade: *fade })
+            }
             RevealPhase::Idle { .. } => None,
         }
     }
@@ -231,6 +274,7 @@ impl RevealPhase {
 #[derive(Clone, Copy, Debug)]
 pub(in crate::runtime) struct Fade<'a> {
     words: &'a [(u32, f64)],
+    word_fades: &'a [f32],
     fade: f32,
 }
 
@@ -249,16 +293,24 @@ impl Fade<'_> {
         let i = self.words.partition_point(|w| w.0 <= byte);
         if i == 0 { return 1.0; }
         let t0 = self.words[i - 1].1;
-        if self.fade <= 0.0 {
+        let fade = self.word_fades.get(i - 1).copied().unwrap_or(self.fade);
+        if fade <= 0.0 {
             return if now >= t0 { 1.0 } else { 0.0 };
         }
-        ease_out(((now - t0) / self.fade as f64) as f32)
+        ease_out(((now - t0) / f64::from(fade)) as f32)
     }
 
     /// Byte offset of the first scheduled unit that has not yet started appearing (`alpha <= 0.0`)
     /// at `now`, or `None` once every scheduled unit has started appearing.
     pub(in crate::runtime) fn visible_cutoff(self, now: f64) -> Option<usize> {
-        let i = self.words.partition_point(|w| unit_visible(w.1, now, self.fade));
+        let mut i = 0;
+        while i < self.words.len() {
+            let fade = self.word_fades.get(i).copied().unwrap_or(self.fade);
+            if !unit_visible(self.words[i].1, now, fade) {
+                break;
+            }
+            i += 1;
+        }
         self.words.get(i).map(|w| w.0 as usize)
     }
 }
@@ -359,14 +411,23 @@ fn grapheme_starts(s: &str, from: usize, out: &mut Vec<u32>) {
 
 /// Drops the leading words that have finished fading at `now`. Their alpha is already 1, so
 /// removing them changes no byte's alpha; it bounds the list to the words still fading.
-fn prune_finished(words: &mut Vec<(u32, f64)>, now: f64, fade: f32) {
-    let done = if fade <= 0.0 {
-        words.partition_point(|w| now >= w.1)
-    } else {
-        words.partition_point(|w| now - w.1 >= f64::from(fade))
-    };
+fn prune_finished(words: &mut Vec<(u32, f64)>, word_fades: &mut Vec<f32>, now: f64, default_fade: f32) {
+    let mut done = 0;
+    while done < words.len() {
+        let fade = word_fades.get(done).copied().unwrap_or(default_fade);
+        let finished = if fade <= 0.0 {
+            now >= words[done].1
+        } else {
+            now - words[done].1 >= f64::from(fade)
+        };
+        if !finished {
+            break;
+        }
+        done += 1;
+    }
     if done > 0 {
         words.drain(..done);
+        word_fades.drain(..done.min(word_fades.len()));
     }
 }
 
@@ -394,7 +455,7 @@ mod unit_tests {
 
     #[test]
     fn a_tick_drops_the_words_that_have_finished() {
-        let mut phase = RevealPhase::Fading { shown: 12, words: vec![(0, 0.0), (5, 0.05), (9, 0.3)], fade: 0.1 };
+        let mut phase = RevealPhase::Fading { shown: 12, prefix_hash: 0, words: vec![(0, 0.0), (5, 0.05), (9, 0.3)], word_fades: vec![0.1; 3], fade: 0.1 };
         phase.step(RevealEvent::Tick { now: 0.2 });
         assert_eq!(phase.words(), [(9, 0.3)], "only the still-fading word is kept");
         assert_eq!(phase.shown(), 12, "shown never moves backwards");
@@ -408,7 +469,7 @@ mod unit_tests {
 
     #[test]
     fn a_commit_drops_the_words_that_finished_before_appending() {
-        let mut phase = RevealPhase::Fading { shown: 10, words: vec![(0, 0.0), (5, 0.05)], fade: 0.1 };
+        let mut phase = RevealPhase::Fading { shown: 10, prefix_hash: prefix_hash(b"0123456789"), words: vec![(0, 0.0), (5, 0.05)], word_fades: vec![0.1; 2], fade: 0.1 };
         phase.step(RevealEvent::Commit {
             content: "0123456789 next",
             fade: 0.1,
@@ -444,7 +505,7 @@ mod unit_tests {
 
     #[test]
     fn grapheme_mode_schedules_unspaced_cjk_append_and_accelerates_long_bursts() {
-        let mut phase = RevealPhase::Idle { shown: 0 };
+        let mut phase = RevealPhase::default();
         let burst = "山河日月".repeat(64);
         phase.step(RevealEvent::Commit {
             content: &burst,
@@ -484,7 +545,9 @@ mod unit_tests {
     fn visible_cutoff_tracks_first_unstarted_unit() {
         let phase = RevealPhase::Fading {
             shown: 11,
+            prefix_hash: 0,
             words: vec![(0, 0.0), (6, 0.05)],
+            word_fades: vec![0.1; 2],
             fade: 0.1,
         };
         let fade = phase.fade().unwrap();
@@ -498,7 +561,9 @@ mod unit_tests {
     fn first_fading_byte_advances_as_settled_prefix_prunes() {
         let mut phase = RevealPhase::Fading {
             shown: 18,
+            prefix_hash: 0,
             words: vec![(0, 0.0), (6, 0.05), (12, 0.25)],
+            word_fades: vec![0.1; 3],
             fade: 0.1,
         };
         assert_eq!(phase.fade().unwrap().first_fading_byte(), Some(0));
@@ -513,5 +578,51 @@ mod unit_tests {
 
         phase.step(RevealEvent::Tick { now: 0.4 });
         assert!(phase.fade().is_none());
+    }
+    #[test]
+    fn per_word_fade_keeps_in_flight_alpha_continuous_and_prefix_rewrite_replaces() {
+        use crate::runtime::motion::tracks::MotionState;
+        use rune_motion::NodeId;
+
+        let mut phase = RevealPhase::default();
+        phase.step(RevealEvent::Commit {
+            content: "alpha beta",
+            fade: 0.15,
+            unit: crate::el::RevealUnit::Word,
+            arrival: Arrival::Entering,
+            chain: None,
+            now: 0.0,
+            reduced_motion: true,
+        });
+        let alpha_before = phase.fade().unwrap().alpha(0, 0.09);
+        phase.step(RevealEvent::Commit {
+            content: "alpha beta gamma",
+            fade: 0.30,
+            unit: crate::el::RevealUnit::Word,
+            arrival: Arrival::Kept,
+            chain: None,
+            now: 0.09,
+            reduced_motion: false,
+        });
+        let fade = phase.fade().unwrap();
+        let alpha_after = fade.alpha(0, 0.09);
+        assert!(
+            (alpha_after - alpha_before).abs() < 1e-6,
+            "existing word alpha jumped on fade duration change: {alpha_before} -> {alpha_after}"
+        );
+        assert_eq!(fade.alpha(0, 0.20), 1.0);
+        let gamma_alpha = fade.alpha(11, 0.20);
+        assert!(gamma_alpha > 0.1 && gamma_alpha < 0.9, "new word uses 0.30 s fade: {gamma_alpha}");
+
+        let mut motion = MotionState::new();
+        let id = NodeId(99);
+        motion.commit_reveal(id, "aaaa", 0.25, crate::el::RevealUnit::Word, 0.0, false, false, true, false, false, false);
+        motion.commit_reveal(id, "aaaa bbbb cccc", 0.25, crate::el::RevealUnit::Word, 0.1, false, true, false, false, false, false);
+        assert!(motion.reveal_fading(id), "appended chunk fades");
+        motion.commit_reveal(id, "xxxx yyyy zzzz", 0.25, crate::el::RevealUnit::Word, 0.12, false, true, false, false, false, false);
+        assert!(
+            !motion.reveal_fading(id) && motion.reveal_caught_up(id, 14),
+            "equal-length prefix rewrite must replace stale fading word offsets"
+        );
     }
 }

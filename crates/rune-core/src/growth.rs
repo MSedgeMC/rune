@@ -33,9 +33,9 @@ pub struct StreamEdge {
     /// Disable when `clip` is true and you want slow-streaming lines full-height once opened
     /// rather than clipped through their descenders while filling left-to-right.
     pub line_lag: bool,
-    /// Optional override for `pace::TRAIL` (half the steady trailing cushion in points; 0 = default).
+    /// Optional override for `pace::C_BASE` (steady trailing cushion in points; 0 = default).
     pub trail: f32,
-    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::ACCEL`). Bounds velocity
+    /// Optional acceleration cap while streaming (pt/s^2; 0 = `pace::A_UP`). Bounds velocity
     /// lurches when a tall block (table row, code card) mounts in one frame.
     pub accel: f32,
 }
@@ -304,6 +304,8 @@ pub struct GrowTrack {
     pub(crate) raw_rate: f32,
     /// Current vertical acceleration a (pt/s^2) for C^2 jerk-limited streaming climbs.
     pub(crate) a: f32,
+    /// Consecutive seconds spent resting at target while `paced()` (drives `pace::RESTART_AFTER`).
+    pub(crate) rest_age: f32,
     /// Whether this track was moving on the previous frame (for `El::on_growth_settled` edge detection).
     #[doc(hidden)]
     pub was_moving: bool,
@@ -317,7 +319,7 @@ const SETTLE_V: f32 = 1.5;
 
 impl GrowTrack {
     pub fn settled(h: f32) -> GrowTrack {
-        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, was_moving: false }
+        GrowTrack { h, v: 0.0, target: h, age: 0.0, mask: 0.0, linear_edge: false, streaming: false, whole: false, duration: 0.0, span: 0.0, motion: Motion::Spring, stage: Stage::Free, lift: Lift::None, restore: 0.0, give: None, pace: Pace::Rest, rate: 0.0, raw_rate: 0.0, a: 0.0, rest_age: 0.0, was_moving: false }
     }
 
     #[doc(hidden)]
@@ -351,10 +353,11 @@ impl GrowTrack {
     pub fn retarget(&mut self, target: f32) {
         if (target - self.target).abs() > 1e-4 {
             let lift = self.lift();
-            // `age` here is how long a resting row has waited: a word after a real pause gets
-            // the higher floor; one in a steady slow stream keeps creeping.
+            // `rest_age` counts only resting substeps (never active climb time): a word after a
+            // real pause gets the restart floor; one right after a long burst keeps creeping.
             let moving = self.moving();
-            let restart = self.streaming && !moving && self.age > pace::RESTART_AFTER;
+            let restart = self.streaming && !moving && self.rest_age > pace::RESTART_AFTER;
+            self.rest_age = 0.0;
             if !moving {
                 self.age = 0.0;
             }
@@ -623,25 +626,45 @@ impl GrowTrack {
             self.h = self.target;
             self.v = 0.0;
             self.a = 0.0;
+            self.rest_age = 0.0;
             self.stage = Stage::Free;
         } else if !self.stage.is_set() && self.at_rest(rem) {
             self.h = self.target;
             self.v = 0.0;
             self.a = 0.0;
             // Time still passes while a paced row rests, so a word after a pause can tell the
-            // pause from a steady stream's next word; a retarget at rest clears it.
-            if self.paced() { self.age += dt; }
+            // pause from a steady stream's next word; a retarget at rest clears `rest_age`, and
+            // the arrival-rate filter keeps cooling so post-pause words do not lurch on stale speed.
+            if self.paced() {
+                self.rest_age += dt;
+                self.raw_rate *= (-dt / pace::TAU_RATE).exp();
+                let unbiased_raw = match self.pace {
+                    Pace::Climbing { active, .. } => {
+                        let bias = 1.0 - (-(active + 0.14) / pace::TAU_RATE).exp();
+                        self.raw_rate / bias.max(0.24)
+                    }
+                    Pace::Rest => self.raw_rate,
+                };
+                self.rate += (unbiased_raw - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
+            }
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
+            self.rest_age = 0.0;
             self.climb(dt, edge, superseded);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
-            // Window-wider rewrap shrank target below h: reset streaming acceleration and fall through.
-            self.a = 0.0;
+            // Window-wider rewrap shrank target below h: ramp streaming acceleration toward 0 with
+            // `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target.
+            self.rest_age = 0.0;
             let (x, _v) = spring.sample(self.h, self.v, self.target, dt);
             let lim = caps::MAX * dt;
             let d = (x - self.h).clamp(-lim, lim);
             let landed = d <= rem;
             self.h = if landed { self.target } else { self.h + d };
             self.v = if landed { 0.0 } else { d / dt };
+            self.a = if landed {
+                0.0
+            } else {
+                self.a + (-self.a).clamp(-pace::J_BRAKE * dt, pace::J_BRAKE * dt)
+            };
             self.age += dt;
         } else if !self.streaming && let Motion::Fold { spring: own, .. } = self.motion {
             // A fold: its own spring for its own time, however far, from the velocity it has.
@@ -654,12 +677,14 @@ impl GrowTrack {
             };
             let (x, v) = own.sample(self.h, self.v, aim, dt);
             let landed = (rem >= 0.0 && x >= aim) || (rem <= 0.0 && x <= aim);
+            self.rest_age = 0.0;
             self.h = if landed { aim } else { x };
             self.v = if landed { 0.0 } else { v };
             self.age += dt;
         } else if self.whole {
             // Content that arrived complete has nothing to read as it opens: one critically
             // damped glide on the spring, however far, which a pinned viewport follows.
+            self.rest_age = 0.0;
             let spring = spring.with_duration(spring.duration * (self.span / WHOLE_REACH).sqrt().max(1.0));
             let (x, v) = spring.sample(self.h, self.v, self.target, dt);
             let landed = (rem >= 0.0 && x >= self.target) || (rem <= 0.0 && x <= self.target);
@@ -692,6 +717,7 @@ impl GrowTrack {
             if landed {
                 d = rem;
             }
+            self.rest_age = 0.0;
             self.h += d;
             self.v = if landed { 0.0 } else { d / dt };
             self.age += dt;
@@ -754,6 +780,7 @@ impl GrowTrack {
                 self.rate = 0.0;
                 self.raw_rate = 0.0;
                 self.a = 0.0;
+                self.rest_age = 0.0;
             }
         }
     }
