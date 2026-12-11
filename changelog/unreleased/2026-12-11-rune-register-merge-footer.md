@@ -1,0 +1,1 @@
+- Fixed `rune_register::merge` leaving two entries with the same name when a `more` item is named like `own`'s last item: the footer is now joined in place and stays last.

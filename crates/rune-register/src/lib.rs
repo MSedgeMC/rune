@@ -71,7 +71,9 @@ pub fn merge<T: Copy>(
     name: impl Fn(&T) -> &'static str,
     join: impl Fn(&mut T, &T),
 ) -> Vec<T> {
-    let (last, own) = own.split_last().map_or((None, own), |(l, rest)| (Some(*l), rest));
+    let (mut last, own) = own
+        .split_last()
+        .map_or((None, own), |(l, rest)| (Some(*l), rest));
     let mut out = Vec::with_capacity(own.len() + more.len() + usize::from(last.is_some()));
     out.extend_from_slice(own);
     for m in more {
@@ -79,7 +81,11 @@ pub fn merge<T: Copy>(
         let key = name(m);
         match out.iter_mut().find(|o| name(o) == key) {
             Some(o) => join(o, m),
-            None => out.push(*m),
+            // The footer can be joined too, and keeps its place at the end.
+            None => match last.as_mut() {
+                Some(f) if name(f) == key => join(f, m),
+                _ => out.push(*m),
+            },
         }
     }
     out.extend(last);

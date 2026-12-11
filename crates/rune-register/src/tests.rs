@@ -35,3 +35,11 @@ fn merge_into_empty_own() {
     let out = merge(&[], &[Item("x", 1)], |i| i.0, |_, _| {});
     assert_eq!(out, [Item("x", 1)]);
 }
+
+#[test]
+fn merge_joins_an_item_named_like_the_footer() {
+    let own = [Item("one", 1), Item("footer", 9)];
+    let more = [Item("footer", 2)];
+    let out = merge(&own, &more, |i| i.0, |o, m| o.1 += m.1);
+    assert_eq!(out, [Item("one", 1), Item("footer", 11)]);
+}
